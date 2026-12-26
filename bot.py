@@ -6,20 +6,18 @@ import subprocess
 import unicodedata
 from datetime import datetime, timezone
 from collections import defaultdict
-import urllib.request
 import discord
 from discord import app_commands
 from discord.ext import commands
+from shazamio import Shazam
 
 # --- CONFIGURATION ---
 ALLOWED_GUILD_ID = 1586451343252652044
 INTRO_FILE_1 = "intro1.mp3"
-INTRO_FILE_2 = "custom_k5_intro.ogg"
+INTRO_FILE_2 = "custom_k5_intro.ogg"  # Server intro (skipped for UNLIMITED role)
 UNLIMITED_ROLE_NAME = "UNLIMITED"
 DAILY_LIMIT = 5
 
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-AUDD_API_TOKEN = os.environ.get("AUDD_API_TOKEN", "")
 DATA_FILE = "bot_stats.json"
 
 # --- STATE & PERSISTENCE ---
@@ -105,102 +103,62 @@ def render_audio_mp3(input_paths: list[str], output_path: str, speed: float = 1.
     if res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or "FFmpeg processing failed.")
 
-# --- AUDIO CHECK & COPYRIGHT VERDICT ---
-def check_audio_stream(file_path: str) -> tuple[bool, float, str]:
+# --- AUDIO CHECK & SHAZAM COPYRIGHT VERDICT ---
+def check_audio_stream(file_path: str) -> tuple[bool, float]:
     cmd = [
         "ffprobe", "-v", "error", "-select_streams", "a:0",
-        "-show_entries", "stream=codec_name,duration:format=duration,tags",
+        "-show_entries", "stream=codec_name,duration:format=duration",
         "-of", "json", file_path
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
-        return False, 0.0, "{}"
+        return False, 0.0
 
     try:
         data = json.loads(res.stdout)
         streams = data.get("streams", [])
         fmt = data.get("format", {})
         if not streams:
-            return False, 0.0, "{}"
+            return False, 0.0
         duration = float(fmt.get("duration") or streams[0].get("duration") or 0.0)
         if duration <= 0.1:
-            return False, 0.0, "{}"
-        tags = json.dumps(fmt.get("tags", {}))
-        return True, duration, tags
+            return False, 0.0
+        return True, duration
     except Exception:
-        return False, 0.0, "{}"
+        return False, 0.0
 
-def recognize_with_audd(file_path: str) -> str | None:
-    if not AUDD_API_TOKEN:
-        return None
-    boundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW"
-    with open(file_path, "rb") as f:
-        file_bytes = f.read()
-
-    body = (
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="api_token"\r\n\r\n'
-        f"{AUDD_API_TOKEN}\r\n"
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="file"; filename="{os.path.basename(file_path)}"\r\n'
-        f"Content-Type: application/octet-stream\r\n\r\n"
-    ).encode("utf-8") + file_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
-
-    req = urllib.request.Request(
-        "https://audd.io",
-        data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        method="POST"
-    )
+async def recognize_with_shazam(file_path: str) -> str | None:
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            res_data = json.loads(resp.read().decode("utf-8"))
-            result = res_data.get("result")
-            if result:
-                artist = result.get("artist", "Unknown")
-                title = result.get("title", "Unknown")
+        async with Shazam() as shazam:
+            out = await shazam.recognize(file_path)
+            if isinstance(out, dict):
+                track = out.get("track")
+                if track:
+                    title = track.get("title", "Unknown")
+                    artist = track.get("subtitle", "Unknown")
+                    return f"Matched commercial track: {artist} - {title}"
+                return "No commercial track match found."
+            track = getattr(out, "track", None)
+            if track:
+                title = getattr(track, "title", "Unknown")
+                artist = getattr(track, "subtitle", "Unknown")
                 return f"Matched commercial track: {artist} - {title}"
             return "No commercial track match found."
     except Exception:
         return None
 
-def get_simple_verdict(filename: str, is_playable: bool, duration: float, tags: str, fingerprint_result: str | None) -> str:
+def get_simple_verdict(is_playable: bool, duration: float, fingerprint_result: str | None) -> str:
     if not is_playable:
         return "**Audio Status:** Broken / Invalid audio file\n**Copyright:** Unable to check (corrupted or empty audio)"
 
     if fingerprint_result and fingerprint_result.startswith("Matched commercial track:"):
-        return f"**Audio Status:** Works ({duration:.1f}s)\n**Copyright:** Yes — Copyrighted ({fingerprint_result.replace('Matched commercial track: ', '')})"
+        track_info = fingerprint_result.replace("Matched commercial track: ", "")
+        return f"**Audio Status:** Works ({duration:.1f}s)\n**Copyright:** Yes — Copyrighted ({track_info})"
 
-    if GROQ_API_KEY:
-        prompt = (
-            "Reply in strictly two lines and nothing else:\n"
-            "Line 1: **Audio Status:** Works\n"
-            "Line 2: **Copyright:** [Yes - Copyrighted / No - Likely Not Copyrighted] (short 5-word reason)\n\n"
-            f"Filename: {filename}\n"
-            f"Metadata: {tags}\n"
-            f"Database scan: {fingerprint_result or 'Not run'}"
-        )
-        url = "https://groq.com"
-        headers = {
-            "Authorization": f"Bearer {GROQ_API_KEY}",
-            "Content-Type": "application/json"
-        }
-        body = json.dumps({
-            "model": "llama-3.1-8b-instant",
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.1,
-            "max_tokens": 80
-        }).encode("utf-8")
+    if fingerprint_result == "No commercial track match found.":
+        return f"**Audio Status:** Works ({duration:.1f}s)\n**Copyright:** No — No Shazam match found"
 
-        try:
-            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data["choices"][0]["message"]["content"].strip()
-        except Exception:
-            pass
-
-    return f"**Audio Status:** Works ({duration:.1f}s)\n**Copyright:** No commercial match detected in file metadata"
+    return f"**Audio Status:** Works ({duration:.1f}s)\n**Copyright:** Unable to complete Shazam scan"
 
 # --- BOT SETUP ---
 class AudioBot(commands.Bot):
@@ -233,15 +191,17 @@ async def on_guild_join(guild: discord.Guild):
         await guild.leave()
 
 # --- SLASH COMMANDS ---
-@bot.tree.command(name="bypass", description="Process audio with intro1.mp3 and custom_k5_intro.ogg into an MP3 file")
+@bot.tree.command(name="bypass", description="Process audio with intros into an MP3 file")
 @app_commands.describe(
     file="Upload your audio file",
+    custom_intro="Optional custom intro audio/video (UNLIMITED role only)",
     speed="Playback speed multiplier (0.5 to 2.0, default 1.0)",
     volume="Volume adjustment in dB (-10.0 to 10.0, default 0.0)"
 )
 async def bypass_cmd(
     interaction: discord.Interaction,
     file: discord.Attachment,
+    custom_intro: discord.Attachment | None = None,
     speed: float = 1.0,
     volume: float = 0.0
 ):
@@ -250,6 +210,14 @@ async def bypass_cmd(
         return
 
     unlimited = has_unlimited_role(interaction.user)
+
+    if custom_intro is not None and not unlimited:
+        await interaction.response.send_message(
+            f"Only users with the **{UNLIMITED_ROLE_NAME}** role can upload a custom intro.",
+            ephemeral=True
+        )
+        return
+
     if not unlimited:
         remaining, next_reset = get_remaining_uses(interaction.user.id)
         if remaining <= 0:
@@ -263,13 +231,15 @@ async def bypass_cmd(
     await interaction.response.defer(thinking=True)
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        in_path = os.path.join(tmpdir, file.filename)
+        in_path = os.path.join(tmpdir, f"main_{file.filename}")
         out_filename = f"{os.path.splitext(file.filename)[0]}.mp3"
         out_path = os.path.join(tmpdir, out_filename)
 
         await file.save(in_path)
 
-        missing = [f for f in (INTRO_FILE_1, INTRO_FILE_2) if not os.path.exists(f)]
+        # Verify required intro files exist
+        required_intros = [INTRO_FILE_1] if unlimited else [INTRO_FILE_1, INTRO_FILE_2]
+        missing = [f for f in required_intros if not os.path.exists(f)]
         if missing:
             await interaction.followup.send(
                 f"Error: Missing required intro file(s): `{', '.join(missing)}`",
@@ -277,7 +247,25 @@ async def bypass_cmd(
             )
             return
 
-        inputs = [INTRO_FILE_1, INTRO_FILE_2, in_path]
+        # Build track order:
+        # 1. intro1.mp3 always plays first
+        inputs = [INTRO_FILE_1]
+
+        # 2. If UNLIMITED, skip INTRO_FILE_2 and optionally add custom_intro after intro1.mp3
+        if unlimited:
+            if custom_intro is not None:
+                if custom_intro.content_type and custom_intro.content_type.startswith("image/"):
+                    await interaction.followup.send("Images are not allowed for `custom_intro`.", ephemeral=True)
+                    return
+                custom_intro_path = os.path.join(tmpdir, f"cintro_{custom_intro.filename}")
+                await custom_intro.save(custom_intro_path)
+                inputs.append(custom_intro_path)
+        else:
+            # Standard users get custom_k5_intro.ogg after intro1.mp3
+            inputs.append(INTRO_FILE_2)
+
+        # 3. Main uploaded audio plays last
+        inputs.append(in_path)
 
         try:
             await asyncio.to_thread(render_audio_mp3, inputs, out_path, speed, volume)
@@ -297,7 +285,7 @@ async def bypass_cmd(
             file=discord.File(out_path, filename=out_filename)
         )
 
-@bot.tree.command(name="test", description="Check if an audio file works and if it is copyrighted")
+@bot.tree.command(name="test", description="Check if an audio file works and if it is copyrighted on Shazam")
 @app_commands.describe(file="Upload an audio file to test")
 async def test_cmd(interaction: discord.Interaction, file: discord.Attachment):
     if interaction.guild_id != ALLOWED_GUILD_ID:
@@ -310,14 +298,12 @@ async def test_cmd(interaction: discord.Interaction, file: discord.Attachment):
         in_path = os.path.join(tmpdir, file.filename)
         await file.save(in_path)
 
-        is_playable, duration, tags = await asyncio.to_thread(check_audio_stream, in_path)
+        is_playable, duration = await asyncio.to_thread(check_audio_stream, in_path)
         fingerprint_result = None
         if is_playable:
-            fingerprint_result = await asyncio.to_thread(recognize_with_audd, in_path)
+            fingerprint_result = await recognize_with_shazam(in_path)
 
-        verdict = await asyncio.to_thread(
-            get_simple_verdict, file.filename, is_playable, duration, tags, fingerprint_result
-        )
+        verdict = get_simple_verdict(is_playable, duration, fingerprint_result)
         await interaction.followup.send(content=verdict)
 
 if __name__ == "__main__":
