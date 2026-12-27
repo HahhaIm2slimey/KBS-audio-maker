@@ -103,7 +103,7 @@ def render_audio_mp3(input_paths: list[str], output_path: str, speed: float = 1.
     if res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or "FFmpeg processing failed.")
 
-# --- AUDIO CHECK & SHAZAM COPYRIGHT VERDICT ---
+# --- AUDIO CHECK & SHAZAM RECOGNITION ---
 def check_audio_stream(file_path: str) -> tuple[bool, float]:
     cmd = [
         "ffprobe", "-v", "error", "-select_streams", "a:0",
@@ -127,7 +127,19 @@ def check_audio_stream(file_path: str) -> tuple[bool, float]:
     except Exception:
         return False, 0.0
 
-async def recognize_with_shazam(file_path: str) -> str | None:
+def extract_shazam_sample(input_path: str, sample_path: str) -> bool:
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", input_path,
+        "-t", "15",
+        "-ac", "1",
+        "-ar", "44100",
+        sample_path
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    return res.returncode == 0 and os.path.exists(sample_path)
+
+async def recognize_with_shazam(file_path: str) -> tuple[str, str | None]:
     try:
         async with Shazam() as shazam:
             out = await shazam.recognize(file_path)
@@ -136,29 +148,95 @@ async def recognize_with_shazam(file_path: str) -> str | None:
                 if track:
                     title = track.get("title", "Unknown")
                     artist = track.get("subtitle", "Unknown")
-                    return f"Matched commercial track: {artist} - {title}"
-                return "No commercial track match found."
+                    return "match", f"{artist} - {title}"
+                return "clear", None
             track = getattr(out, "track", None)
             if track:
                 title = getattr(track, "title", "Unknown")
                 artist = getattr(track, "subtitle", "Unknown")
-                return f"Matched commercial track: {artist} - {title}"
-            return "No commercial track match found."
-    except Exception:
-        return None
+                return "match", f"{artist} - {title}"
+            return "clear", None
+    except Exception as e:
+        print(f"Shazam scan error: {e}")
+        return "error", str(e)
 
-def get_simple_verdict(is_playable: bool, duration: float, fingerprint_result: str | None) -> str:
+def build_copyright_embed(
+    filename: str,
+    file_size_bytes: int,
+    is_playable: bool,
+    status: str,
+    track_info: str | None
+) -> discord.Embed:
+    size_kb = f"{file_size_bytes / 1024:.1f} KB"
+
     if not is_playable:
-        return "**Audio Status:** Broken / Invalid audio file\n**Copyright:** Unable to check (corrupted or empty audio)"
+        embed = discord.Embed(
+            title="[ ERROR ] Invalid Audio File",
+            description=(
+                "```\nSHAZAM RESULT : UNABLE TO READ AUDIO\n```\n"
+                "FFprobe could not find a valid audio stream in this file.\n\n"
+                "> Make sure the file is not corrupted or muted."
+            ),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.add_field(name="File", value=f"`{filename}`", inline=False)
+        embed.add_field(name="Size", value=f"`{size_kb}`", inline=False)
+        embed.add_field(name="Recommendation", value="`Re-export as MP3/OGG and retry`", inline=False)
+        embed.set_footer(text="Powered by Shazam")
+        return embed
 
-    if fingerprint_result and fingerprint_result.startswith("Matched commercial track:"):
-        track_info = fingerprint_result.replace("Matched commercial track: ", "")
-        return f"**Audio Status:** Works ({duration:.1f}s)\n**Copyright:** Yes — Copyrighted ({track_info})"
+    if status == "match":
+        embed = discord.Embed(
+            title="[ FLAGGED ] Copyright Match Found",
+            description=(
+                f"```\nSHAZAM RESULT : {track_info}\n```\n"
+                "Shazam identified a registered commercial recording in this audio.\n\n"
+                "> Uploading copyrighted audio directly to Roblox risks moderation or removal."
+            ),
+            color=discord.Color.red(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.add_field(name="File", value=f"`{filename}`", inline=False)
+        embed.add_field(name="Size", value=f"`{size_kb}`", inline=False)
+        embed.add_field(name="Recommendation", value="`High copyright risk — modify before uploading`", inline=False)
+        embed.set_footer(text="Powered by Shazam")
+        return embed
 
-    if fingerprint_result == "No commercial track match found.":
-        return f"**Audio Status:** Works ({duration:.1f}s)\n**Copyright:** No — No Shazam match found"
+    if status == "clear":
+        embed = discord.Embed(
+            title="[ CLEAR ] No Copyright Match",
+            description=(
+                "```\nSHAZAM RESULT : NO MATCH FOUND\n```\n"
+                "Shazam could not identify this audio in its database.\n\n"
+                "> This audio is likely safe to upload on Roblox.\n\n"
+                "```\n- Note: \"no match\" does not guarantee 100% copyright-free.\n"
+                "  Some lesser-known tracks may not be in Shazam's index.\n```"
+            ),
+            color=discord.Color.green(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        embed.add_field(name="File", value=f"`{filename}`", inline=False)
+        embed.add_field(name="Size", value=f"`{size_kb}`", inline=False)
+        embed.add_field(name="Recommendation", value="`Safe to upload — monitor after publishing`", inline=False)
+        embed.set_footer(text="Powered by Shazam")
+        return embed
 
-    return f"**Audio Status:** Works ({duration:.1f}s)\n**Copyright:** Unable to complete Shazam scan"
+    embed = discord.Embed(
+        title="[ WARNING ] Shazam Scan Incomplete",
+        description=(
+            "```\nSHAZAM RESULT : CONNECTION / SCAN ERROR\n```\n"
+            "Shazam could not complete the scan right now.\n\n"
+            "> Try running `/copyright_check` again in a few seconds."
+        ),
+        color=discord.Color.orange(),
+        timestamp=datetime.now(timezone.utc)
+    )
+    embed.add_field(name="File", value=f"`{filename}`", inline=False)
+    embed.add_field(name="Size", value=f"`{size_kb}`", inline=False)
+    embed.add_field(name="Recommendation", value="`Retry scan before uploading`", inline=False)
+    embed.set_footer(text="Powered by Shazam")
+    return embed
 
 # --- BOT SETUP ---
 class AudioBot(commands.Bot):
@@ -169,7 +247,10 @@ class AudioBot(commands.Bot):
 
     async def setup_hook(self):
         guild = discord.Object(id=ALLOWED_GUILD_ID)
-        self.tree.copy_global_to(guild=guild)
+        # Clear any old global commands so duplicates never appear
+        self.tree.clear_commands(guild=None)
+        await self.tree.sync(guild=None)
+        # Sync commands strictly to the authorized guild
         await self.tree.sync(guild=guild)
 
 bot = AudioBot()
@@ -191,7 +272,11 @@ async def on_guild_join(guild: discord.Guild):
         await guild.leave()
 
 # --- SLASH COMMANDS ---
-@bot.tree.command(name="bypass", description="Process audio with intros into an MP3 file")
+@bot.tree.command(
+    name="bypass",
+    description="Process audio with intros into an MP3 file",
+    guild=discord.Object(id=ALLOWED_GUILD_ID)
+)
 @app_commands.describe(
     file="Upload your audio file",
     custom_intro="Optional custom intro audio/video (UNLIMITED role only)",
@@ -237,7 +322,6 @@ async def bypass_cmd(
 
         await file.save(in_path)
 
-        # Verify required intro files exist
         required_intros = [INTRO_FILE_1] if unlimited else [INTRO_FILE_1, INTRO_FILE_2]
         missing = [f for f in required_intros if not os.path.exists(f)]
         if missing:
@@ -247,11 +331,8 @@ async def bypass_cmd(
             )
             return
 
-        # Build track order:
-        # 1. intro1.mp3 always plays first
         inputs = [INTRO_FILE_1]
 
-        # 2. If UNLIMITED, skip INTRO_FILE_2 and optionally add custom_intro after intro1.mp3
         if unlimited:
             if custom_intro is not None:
                 if custom_intro.content_type and custom_intro.content_type.startswith("image/"):
@@ -261,10 +342,8 @@ async def bypass_cmd(
                 await custom_intro.save(custom_intro_path)
                 inputs.append(custom_intro_path)
         else:
-            # Standard users get custom_k5_intro.ogg after intro1.mp3
             inputs.append(INTRO_FILE_2)
 
-        # 3. Main uploaded audio plays last
         inputs.append(in_path)
 
         try:
@@ -285,9 +364,13 @@ async def bypass_cmd(
             file=discord.File(out_path, filename=out_filename)
         )
 
-@bot.tree.command(name="test", description="Check if an audio file works and if it is copyrighted on Shazam")
-@app_commands.describe(file="Upload an audio file to test")
-async def test_cmd(interaction: discord.Interaction, file: discord.Attachment):
+@bot.tree.command(
+    name="copyright_check",
+    description="Scan an audio file with Shazam to check for copyright matches",
+    guild=discord.Object(id=ALLOWED_GUILD_ID)
+)
+@app_commands.describe(file="Upload an audio file to scan with Shazam")
+async def copyright_check_cmd(interaction: discord.Interaction, file: discord.Attachment):
     if interaction.guild_id != ALLOWED_GUILD_ID:
         await interaction.response.send_message("This command is locked to the authorized server.", ephemeral=True)
         return
@@ -296,15 +379,26 @@ async def test_cmd(interaction: discord.Interaction, file: discord.Attachment):
 
     with tempfile.TemporaryDirectory() as tmpdir:
         in_path = os.path.join(tmpdir, file.filename)
+        sample_path = os.path.join(tmpdir, "shazam_sample.wav")
         await file.save(in_path)
 
-        is_playable, duration = await asyncio.to_thread(check_audio_stream, in_path)
-        fingerprint_result = None
-        if is_playable:
-            fingerprint_result = await recognize_with_shazam(in_path)
+        is_playable, _ = await asyncio.to_thread(check_audio_stream, in_path)
+        status = "error"
+        track_info = None
 
-        verdict = get_simple_verdict(is_playable, duration, fingerprint_result)
-        await interaction.followup.send(content=verdict)
+        if is_playable:
+            trimmed = await asyncio.to_thread(extract_shazam_sample, in_path, sample_path)
+            scan_target = sample_path if trimmed else in_path
+            status, track_info = await recognize_with_shazam(scan_target)
+
+        embed = build_copyright_embed(
+            filename=file.filename,
+            file_size_bytes=file.size,
+            is_playable=is_playable,
+            status=status,
+            track_info=track_info
+        )
+        await interaction.followup.send(embed=embed)
 
 if __name__ == "__main__":
     token = os.environ.get("DISCORD_TOKEN")
