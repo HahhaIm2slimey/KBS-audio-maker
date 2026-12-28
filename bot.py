@@ -1,4 +1,5 @@
 import os
+import io
 import json
 import asyncio
 import tempfile
@@ -6,6 +7,7 @@ import subprocess
 import unicodedata
 from datetime import datetime, timezone
 from collections import defaultdict
+from PIL import Image
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -45,7 +47,6 @@ def save_stats():
         os.replace(tmp_file, DATA_FILE)
     except Exception as e:
         print(f"Failed to save stats: {e}")
-
 def get_remaining_uses(user_id: int) -> tuple[int, float | None]:
     now = datetime.now(timezone.utc).timestamp()
     cutoff = now - 86400
@@ -71,6 +72,18 @@ def has_unlimited_role(member: discord.Member) -> bool:
         if unicodedata.normalize("NFKC", role.name).upper() == target:
             return True
     return False
+
+# --- IMAGE SQUISH PROCESSING (/decal) ---
+def squish_image_bytes(image_bytes: bytes, target_height: int) -> io.BytesIO:
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGBA")
+        orig_w, _ = img.size
+        squished = img.resize((orig_w, target_height), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        squished.save(out, format="PNG")
+        out.seek(0)
+        return out
 
 # --- AUDIO PROCESSING (FFMPEG -> MP3) ---
 def render_audio_mp3(input_paths: list[str], output_path: str, speed: float = 1.0, volume_db: float = 0.0):
@@ -102,7 +115,6 @@ def render_audio_mp3(input_paths: list[str], output_path: str, speed: float = 1.
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or "FFmpeg processing failed.")
-
 # --- AUDIO CHECK & SHAZAM RECOGNITION ---
 def check_audio_stream(file_path: str) -> tuple[bool, float]:
     cmd = [
@@ -237,7 +249,6 @@ def build_copyright_embed(
     embed.add_field(name="Recommendation", value="`Retry scan before uploading`", inline=False)
     embed.set_footer(text="Powered by Shazam")
     return embed
-
 # --- BOT SETUP ---
 class AudioBot(commands.Bot):
     def __init__(self):
@@ -363,6 +374,63 @@ async def bypass_cmd(
             content=status_msg,
             file=discord.File(out_path, filename=out_filename)
         )
+@bot.tree.command(
+    name="decal",
+    description="Squish an image into a horizontal strip for Roblox decals (UNLIMITED role only)",
+    guild=discord.Object(id=ALLOWED_GUILD_ID)
+)
+@app_commands.describe(
+    image="Upload the image you want to squish",
+    height="Target pixel height (45 to 100, default 45)"
+)
+@app_commands.choices(height=[
+    app_commands.Choice(name="45px", value=45),
+    app_commands.Choice(name="50px", value=50),
+    app_commands.Choice(name="55px", value=55),
+    app_commands.Choice(name="60px", value=60),
+    app_commands.Choice(name="65px", value=65),
+    app_commands.Choice(name="70px", value=70),
+    app_commands.Choice(name="75px", value=75),
+    app_commands.Choice(name="80px", value=80),
+    app_commands.Choice(name="90px", value=90),
+    app_commands.Choice(name="95px", value=95),
+    app_commands.Choice(name="100px", value=100),
+])
+async def decal_cmd(
+    interaction: discord.Interaction,
+    image: discord.Attachment,
+    height: app_commands.Choice[int] | None = None
+):
+    if interaction.guild_id != ALLOWED_GUILD_ID:
+        await interaction.response.send_message("This command is locked to the authorized server.", ephemeral=True)
+        return
+
+    if not has_unlimited_role(interaction.user):
+        await interaction.response.send_message(
+            f"Only users with the **{UNLIMITED_ROLE_NAME}** role can use `/decal`.",
+            ephemeral=True
+        )
+        return
+
+    valid_exts = (".png", ".jpg", ".jpeg", ".webp")
+    is_image = (image.content_type and image.content_type.startswith("image/")) or image.filename.lower().endswith(valid_exts)
+    if not is_image:
+        await interaction.response.send_message("Please upload a valid image file (PNG, JPG, WEBP).", ephemeral=True)
+        return
+
+    await interaction.response.defer(thinking=True)
+
+    target_height = height.value if height else 45
+    try:
+        raw_bytes = await image.read()
+        squished_io = await asyncio.to_thread(squish_image_bytes, raw_bytes, target_height)
+        out_name = f"{os.path.splitext(image.filename)[0]}_decal_{target_height}px.png"
+        await interaction.followup.send(
+            content=f"Done! Squished to **{target_height}px** height (**UNLIMITED**).",
+            file=discord.File(squished_io, filename=out_name)
+        )
+    except Exception as e:
+        await interaction.followup.send(f"Image processing error: `{e}`", ephemeral=True)
 
 @bot.tree.command(
     name="copyright_check",
